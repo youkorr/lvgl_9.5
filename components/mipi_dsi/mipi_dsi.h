@@ -111,6 +111,7 @@ class MipiDsi final : public display::Display {
   void write_to_display_(int x_start, int y_start, int w, int h, const uint8_t *ptr, int x_offset, int y_offset,
                          int x_pad);
   bool check_buffer_();
+  void report_direct_();
   GPIOPin *reset_pin_{nullptr};
   std::vector<GPIOPin *> enable_pins_{};
   size_t width_{};
@@ -140,6 +141,11 @@ class MipiDsi final : public display::Display {
   uint8_t num_fbs_{1};
   void *framebuffers_[3]{nullptr, nullptr, nullptr};
   bool present_pending_{false};  // a swap was issued and its trans-done not yet awaited
+  // Direct buffers' own counters, touched only by their single producer.
+  uint32_t direct_presents_{0};
+  uint32_t direct_wait_us_{0};
+  uint32_t direct_report_ms_{0};
+  uint32_t direct_frames_at_{0};
   uint16_t x_low_{1};
   uint16_t y_low_{1};
   uint16_t x_high_{0};

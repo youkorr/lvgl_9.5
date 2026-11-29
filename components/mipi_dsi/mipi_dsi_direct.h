@@ -10,6 +10,10 @@ class Display;
 
 namespace esphome::mipi_dsi {
 
+// ScanoutBuffers::current_selected() exists: a producer can wait for the panel
+// to take a picture before replacing it.
+#define MIPI_DSI_DIRECT_CURRENT_SELECTED 1
+
 // One producer owns this state. Only frame_complete() runs from the ISR.
 // A draw_bitmap on a panel buffer changes the driver's NEXT buffer; its
 // color-trans-done callback is immediate, not a scan-out completion.
@@ -22,6 +26,7 @@ class ScanoutBuffers {
     }
     this->current_ = 0;  // ESP-IDF starts DPI on fb[0].
     this->frames_.store(0, std::memory_order_relaxed);
+    this->presented_at_ = UINT32_MAX;  // fb[0] is being scanned already
   }
   void frame_complete() { this->frames_.fetch_add(1, std::memory_order_release); }
   void *acquire() {
@@ -57,8 +62,21 @@ class ScanoutBuffers {
     this->until_[this->current_] = this->frames_.load(std::memory_order_acquire) + 2;
     this->current_ = i;
     this->state_[i] = CURRENT;
+    this->presented_at_ = this->frames_.load(std::memory_order_acquire);
     return true;
   }
+  // Whether the panel has had its chance to scan the current picture: a
+  // completion has come since it was presented. Presenting again before that
+  // replaces a picture nobody saw, which the producer still counts as drawn.
+  // Measured on a workstation at the Guition's 51.97 Hz with Portall's own
+  // code (tools/checkstream.py in esphome_esp-video): a producer that was
+  // always behind and decoded in under ~9 ms locked into 26 pictures a second
+  // on the glass while presenting 52, and one decoding in 15-17 ms lost 2-6 a
+  // second. Not proof in one case: a present landing on the other core between
+  // the ISR's selection and its completion counts as seen. That window is the
+  // ISR's own few microseconds, and the cost is one picture, once.
+  bool current_selected() const { return this->frames_.load(std::memory_order_acquire) != this->presented_at_; }
+  uint32_t frames() const { return this->frames_.load(std::memory_order_acquire); }
 
  private:
   enum State : uint8_t { FREE, LEASED, CURRENT, RETIRED };
@@ -72,6 +90,7 @@ class ScanoutBuffers {
   State state_[3]{};
   uint32_t until_[3]{};
   int current_{0};
+  uint32_t presented_at_{UINT32_MAX};  // producer only
   std::atomic<uint32_t> frames_{0};
 };
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "The scan-out counter must be ISR-safe");

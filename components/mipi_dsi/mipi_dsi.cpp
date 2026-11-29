@@ -13,11 +13,31 @@ namespace esphome::mipi_dsi {
 // that might have been allocated in PSRAM. Only the published panel counts.
 static ScanoutBuffers direct_buffers;
 static std::atomic<esp_lcd_panel_handle_t> direct_handle{nullptr};
+// Given at every completion, so a producer waiting for a buffer, or for the
+// panel to take its picture, wakes on that refresh instead of up to a tick
+// later. Static storage, in internal RAM, set before direct_handle is published.
+static StaticSemaphore_t direct_refresh_storage;
+static SemaphoreHandle_t direct_refresh{nullptr};
 static bool IRAM_ATTR notify_frame_complete(esp_lcd_panel_handle_t panel,
                                            esp_lcd_dpi_panel_event_data_t *, void *) {
-  if (panel == direct_handle.load(std::memory_order_acquire))
-    direct_buffers.frame_complete();
-  return false;
+  if (panel != direct_handle.load(std::memory_order_acquire))
+    return false;
+  direct_buffers.frame_complete();
+  BaseType_t need_yield = pdFALSE;
+  xSemaphoreGiveFromISR(direct_refresh, &need_yield);
+  return need_yield == pdTRUE;
+}
+
+// How long a producer may wait for the panel to take the picture it replaces:
+// a refresh is 16-20 ms on the panels this drives, so three is a panel that
+// stopped, and then the swap goes ahead rather than holding the producer.
+static constexpr uint32_t DIRECT_SCANOUT_WAIT_US = 60000;
+static constexpr uint32_t DIRECT_REPORT_MS = 5000;
+
+// Waits for the next completion, at most `us` microseconds, at least a tick.
+static void wait_for_refresh(uint32_t us) {
+  TickType_t ticks = pdMS_TO_TICKS(us / 1000);
+  xSemaphoreTake(direct_refresh, ticks > 0 ? ticks : 1);
 }
 
 // g_fast_present is an inline variable defined in mipi_dsi_fast_present.h; we
@@ -226,6 +246,7 @@ void MipiDsi::setup() {
 
   if (this->num_fbs_ == 3) {
     direct_buffers.init(this->framebuffers_);
+    direct_refresh = xSemaphoreCreateBinaryStatic(&direct_refresh_storage);
     direct_handle.store(this->handle_, std::memory_order_release);
     g_direct_panel = {this, this, static_cast<int>(this->width_), static_cast<int>(this->height_),
                       3 - static_cast<int>(this->color_depth_), this->width_ * this->height_ *
@@ -343,7 +364,7 @@ void MipiDsi::present_framebuffer(void *fb) {
 
 uint8_t *MipiDsi::acquire_direct_buffer(uint32_t timeout_ms) {
   const uint32_t start = millis();
-  do {
+  while (true) {
     if (void *fb = direct_buffers.acquire()) {
       const size_t size = this->width_ * this->height_ * (3 - this->color_depth_);
 #ifdef CONFIG_CACHE_L2_CACHE_LINE_SIZE
@@ -364,19 +385,67 @@ uint8_t *MipiDsi::acquire_direct_buffer(uint32_t timeout_ms) {
       }
       return static_cast<uint8_t *>(fb);
     }
-    vTaskDelay(1);
-  } while (millis() - start < timeout_ms);
-  return nullptr;
+    // A retired buffer frees at a completion: wait for the next one.
+    const uint32_t spent = millis() - start;
+    if (spent >= timeout_ms)
+      return nullptr;
+    wait_for_refresh((timeout_ms - spent) * 1000);
+  }
 }
 
 bool MipiDsi::present_direct_buffer(uint8_t *buffer) {
   if (!direct_buffers.leased(buffer))
     return false;
+  // Never replace a picture the panel has not taken yet. A swap is only a
+  // change of the NEXT buffer, so two in one refresh throw the first picture
+  // away while the producer counts it as drawn. Waiting costs at most the rest
+  // of a refresh, which a producer this far ahead has to spend anyway.
+  const uint32_t wait_start = micros();
+  while (!direct_buffers.current_selected()) {
+    const uint32_t spent = micros() - wait_start;
+    if (spent >= DIRECT_SCANOUT_WAIT_US)
+      break;
+    wait_for_refresh(DIRECT_SCANOUT_WAIT_US - spent);
+  }
+  this->direct_wait_us_ += micros() - wait_start;
   xSemaphoreTake(this->io_lock_, 0);
   const auto err = esp_lcd_panel_draw_bitmap(this->handle_, 0, 0, this->width_, this->height_, buffer);
   // A real panel buffer is not copied; this token says nothing about scan-out.
   xSemaphoreTake(this->io_lock_, 0);
-  return err == ESP_OK && direct_buffers.presented(buffer);
+  const bool presented = err == ESP_OK && direct_buffers.presented(buffer);
+  if (presented)
+    this->direct_presents_++;
+  this->report_direct_();
+  return presented;
+}
+
+// What the glass really does, which the producer cannot see: refreshes, and
+// how many of them brought a new picture. Each present is taken by the panel
+// before the next one (above), so the presents are the new pictures and the
+// rest of the refreshes showed the same one again.
+void MipiDsi::report_direct_() {
+  const uint32_t now = millis();
+  // A window that spans a pause (nothing presented for a while) would count
+  // its idle refreshes as repeats: start a fresh one instead of reporting it.
+  if (this->direct_report_ms_ == 0 || now - this->direct_report_ms_ > 2 * DIRECT_REPORT_MS) {
+    this->direct_report_ms_ = now;
+    this->direct_frames_at_ = direct_buffers.frames();
+    this->direct_presents_ = this->direct_wait_us_ = 0;
+    return;
+  }
+  const uint32_t elapsed = now - this->direct_report_ms_;
+  if (elapsed < DIRECT_REPORT_MS)
+    return;
+  const uint32_t frames = direct_buffers.frames();
+  const uint32_t refreshes = frames - this->direct_frames_at_;
+  const uint32_t repeats = refreshes > this->direct_presents_ ? refreshes - this->direct_presents_ : 0;
+  ESP_LOGD(TAG, "Direct buffers: %.1f refreshes/s, %.1f new pictures/s on the panel, %.1f repeated, "
+           "%u ms/s waiting for the panel to take a picture",
+           refreshes * 1000.0f / elapsed, this->direct_presents_ * 1000.0f / elapsed, repeats * 1000.0f / elapsed,
+           (unsigned) (this->direct_wait_us_ / elapsed));
+  this->direct_report_ms_ = now;
+  this->direct_frames_at_ = frames;
+  this->direct_presents_ = this->direct_wait_us_ = 0;
 }
 
 void MipiDsi::cancel_direct_buffer(uint8_t *buffer) { direct_buffers.cancel(buffer); }
