@@ -141,6 +141,9 @@ def model_schema(config):
             # Number of DPI framebuffers. 2 enables the zero-copy swap present
             # (LVGL fast path); 1 keeps the classic single-buffer copy flush.
             cv.Optional("framebuffers", default=1): cv.int_range(min=1, max=3),
+            # Experiment: give the panel's scan-out reads priority on the
+            # memory bus over the JPEG engine, the PPA and DMA2D copies.
+            cv.Optional("scanout_priority", default=False): cv.boolean,
         }
     )
     return cv.All(
@@ -216,6 +219,8 @@ async def to_code(config):
     cg.add(var.set_lanes(int(config[CONF_LANES])))
     cg.add(var.set_lane_bit_rate(config[CONF_LANE_BIT_RATE] / 1.0e6))
     cg.add(var.set_num_framebuffers(config["framebuffers"]))
+    if config["scanout_priority"]:
+        cg.add(var.set_scanout_priority(True))
     if reset_pin := config.get(CONF_RESET_PIN):
         reset = await cg.gpio_pin_expression(reset_pin)
         cg.add(var.set_reset_pin(reset))

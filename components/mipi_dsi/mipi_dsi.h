@@ -63,6 +63,7 @@ class MipiDsi final : public display::Display {
   // Number of DPI framebuffers to allocate (1 = classic copy flush; 2 = enables
   // the zero-copy swap present used by the LVGL fast path).
   void set_num_framebuffers(uint8_t n) { this->num_fbs_ = n; }
+  void set_scanout_priority(bool on) { this->scanout_priority_ = on; }
 
   // --- Fast-present API (used by the LVGL fast path when num_fbs >= 2) ---
   // Number of DPI framebuffers actually allocated by the driver.
@@ -139,6 +140,7 @@ class MipiDsi final : public display::Display {
   SemaphoreHandle_t io_lock_{};
   uint8_t *buffer_{nullptr};
   uint8_t num_fbs_{1};
+  bool scanout_priority_{false};
   void *framebuffers_[3]{nullptr, nullptr, nullptr};
   bool present_pending_{false};  // a swap was issued and its trans-done not yet awaited
   // Direct buffers' own counters, touched only by their single producer.

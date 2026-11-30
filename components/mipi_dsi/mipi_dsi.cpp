@@ -5,6 +5,7 @@
 #include "mipi_dsi_direct.h"
 #include "esphome/core/helpers.h"
 #include "esp_cache.h"
+#include "hal/axi_icm_ll.h"
 #include "esp_heap_caps.h"
 
 namespace esphome::mipi_dsi {
@@ -144,6 +145,17 @@ void MipiDsi::setup() {
     return;
   }
 #endif
+  if (this->scanout_priority_) {
+    // The panel reads its frame buffer from PSRAM through DW-GDMA master port 1
+    // (DW_GDMA_LL_MASTER_PORT_MEMORY in ESP-IDF's dw_gdma_ll.h, "gdma_mst2" in
+    // the registers); a read that comes too late is an underrun, which ESP-IDF
+    // says turns the panel blue. Both registers reset to 0 for every master,
+    // and no ESP-IDF driver sets them, so 15 puts this master ahead of the JPEG
+    // engine and the PPA (DMA2D), the cache and the CPU. Which of the two the
+    // arbiter honours is not documented, so both are set.
+    axi_icm_ll_set_dw_gdma_qos_arbiter_prio(1, AXI_ICM.mst_awqos_reg0.reg_gdma_mst2_awqos, 15);
+    AXI_ICM.mst_arb_priority_reg0.reg_gdma_mst2_priority = 15;
+  }
   if (this->reset_pin_ != nullptr) {
     this->reset_pin_->setup();
     this->reset_pin_->digital_write(true);
@@ -617,6 +629,18 @@ void MipiDsi::dump_config() {
                 this->vsync_back_porch_, this->vsync_front_porch_, (3 - this->color_depth_) * 8, this->pixel_mode_,
                 YESNO(this->invert_colors_), this->pclk_frequency_);
   LOG_PIN("  Reset Pin ", this->reset_pin_);
+  ESP_LOGCONFIG(TAG,
+                "  Memory bus priority, read QoS / arbitration: scan-out %u/%u, DMA2D (JPEG, PPA) %u/%u, "
+                "cache %u/%u, CPU %u/%u%s",
+                (unsigned) AXI_ICM.mst_arqos_reg0.reg_gdma_mst2_arqos,
+                (unsigned) AXI_ICM.mst_arb_priority_reg0.reg_gdma_mst2_priority,
+                (unsigned) AXI_ICM.mst_arqos_reg0.reg_dma2d_arqos,
+                (unsigned) AXI_ICM.mst_arb_priority_reg0.reg_dma2d_priority,
+                (unsigned) AXI_ICM.mst_arqos_reg0.reg_cache_arqos,
+                (unsigned) AXI_ICM.mst_arb_priority_reg0.reg_cache_priority,
+                (unsigned) AXI_ICM.mst_arqos_reg0.reg_cpu_arqos,
+                (unsigned) AXI_ICM.mst_arb_priority_reg0.reg_cpu_priority,
+                this->scanout_priority_ ? " (scanout_priority: true)" : "");
 }
 }  // namespace esphome::mipi_dsi
 #endif  // USE_ESP32_VARIANT_ESP32P4
